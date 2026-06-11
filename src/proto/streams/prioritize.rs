@@ -658,6 +658,11 @@ impl Prioritize {
         if stream.send_flow.available() > 0 {
             debug_assert!(!stream.pending_send.is_empty());
             self.pending_send.push(stream);
+        } else {
+            // The stream has no assigned capacity. Try to assign some from
+            // the connection, or queue it in pending_capacity so it will be
+            // served when the next connection WINDOW_UPDATE arrives.
+            self.try_assign_capacity(stream);
         }
     }
 

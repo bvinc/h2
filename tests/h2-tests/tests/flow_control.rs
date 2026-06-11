@@ -2814,3 +2814,104 @@ async fn poll_capacity_window_update_settings_race() {
 
     join(srv, h2).await;
 }
+
+#[tokio::test]
+async fn many_streams_complete_with_only_connection_window_updates() {
+    // Regression test: when many streams share a connection window, each
+    // stream's DATA frame gets partially sent. After the partial send, the
+    // remainder is reclaimed via push_back_frame. If the stream has zero
+    // available capacity at that point, it must be re-queued to
+    // pending_capacity so that future connection WINDOW_UPDATEs can serve it.
+    // Without that, the stream is orphaned from all scheduling queues and
+    // never makes progress.
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    const NUM_STREAMS: usize = 16;
+    // Each stream sends this much data. With the default 65535 connection
+    // window shared among 16 streams, each gets ~4KB initially, requiring
+    // multiple rounds of partial sends to complete 16KB.
+    const BODY_SIZE: usize = 16_384;
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+
+        // Receive all HEADERS and DATA frames in whatever order they come.
+        // Send connection-level WINDOW_UPDATEs to replenish consumed capacity.
+        // We do NOT send stream-level WINDOW_UPDATEs since stream windows (65535)
+        // are large enough to not be the bottleneck.
+        let mut received = vec![0usize; NUM_STREAMS];
+        let total_expected = NUM_STREAMS * BODY_SIZE;
+        let mut total_received = 0;
+        let mut headers_received = 0;
+
+        while total_received < total_expected || headers_received < NUM_STREAMS {
+            let frame = srv.next().await.unwrap().unwrap();
+            match frame {
+                frame::Frame::Headers(_) => {
+                    headers_received += 1;
+                }
+                frame::Frame::Data(data) => {
+                    let id = data.stream_id();
+                    let idx = ((u32::from(id) - 1) / 2) as usize;
+                    let len = data.payload().len();
+                    received[idx] += len;
+                    total_received += len;
+
+                    // Send a connection WINDOW_UPDATE to replenish what was consumed.
+                    // This is the ONLY window update — no per-stream updates.
+                    srv.send_frame(frames::window_update(0, len as u32)).await;
+                }
+                _ => {}
+            }
+        }
+
+        // Verify each stream sent its full body
+        for (i, &r) in received.iter().enumerate() {
+            assert_eq!(
+                r, BODY_SIZE,
+                "stream {} only sent {}/{} bytes",
+                i * 2 + 1,
+                r,
+                BODY_SIZE
+            );
+        }
+
+        // Send responses to close streams cleanly
+        for i in 0..NUM_STREAMS {
+            let id = (i as u32 * 2 + 1) as u32;
+            srv.send_frame(frames::headers(id).response(200).eos()).await;
+        }
+    };
+
+    let h2 = async move {
+        let (mut client, mut h2) = client::handshake(io).await.unwrap();
+
+        let mut responses = vec![];
+
+        for _ in 0..NUM_STREAMS {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("https://example.com/")
+                .body(())
+                .unwrap();
+
+            let (response, mut stream) = client.send_request(request, false).unwrap();
+            stream
+                .send_data(vec![0u8; BODY_SIZE].into(), true)
+                .unwrap();
+            responses.push(response);
+        }
+
+        // Drive the connection to completion and await all responses
+        for response in responses {
+            let resp = h2.drive(response).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        h2.await.unwrap();
+    };
+
+    join(srv, h2).await;
+}
